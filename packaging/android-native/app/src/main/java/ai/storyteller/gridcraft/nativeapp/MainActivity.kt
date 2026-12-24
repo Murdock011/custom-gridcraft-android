@@ -204,9 +204,59 @@ class MainActivity : GameActivity() {
     private var saveTicket = 0L
     private var saveSource = ""
 
+    /** File copies run here, off the main thread: a large file or a slow provider (cloud storage) must not freeze the screen. */
+    private val io = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** Writes [src] over the document at [uri] and checks that every byte arrived. */
+    private fun copyOut(uri: Uri, src: File) {
+        val out = contentResolver.openOutputStream(uri, "wt") ?: throw java.io.FileNotFoundException(uri.toString())
+        val copied = out.use { o -> src.inputStream().use { it.copyTo(o) }.also { o.flush() } }
+        if (copied != src.length()) throw java.io.IOException("only $copied of ${src.length()} bytes were written")
+    }
+
+    /** Copies the document at [uri] to a new cache file and returns it. */
+    private fun copyIn(uri: Uri): File {
+        val dest = File(cacheDir, "open-${System.nanoTime()}.bin")
+        try {
+            contentResolver.openInputStream(uri)?.use { input -> dest.outputStream().use { input.copyTo(it) } }
+                ?: throw java.io.FileNotFoundException(uri.toString())
+        } catch (e: Exception) {
+            dest.delete()
+            throw e
+        }
+        return dest
+    }
+
+    /** Ends the file step that [filesBusy] holds, from any thread, and starts the next one. */
+    private fun fileStepDone() {
+        handler.post {
+            filesBusy = false
+            nextFile()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // A save picker can outlive the process: its result still needs the cache file it saves.
+        outState.putLong("saveTicket", saveTicket)
+        outState.putString("saveSource", saveSource)
+    }
+
     private companion object {
         const val XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+        /**
+         * Whether an activity in this process has started the native UI loop. The loop (eframe) can run only
+         * once per process, so a second activity (the system recreates MainActivity for a change it cannot be
+         * told to handle itself, such as a resource overlay or a theme colour change) hands over to
+         * [RestartActivity], which ends this process and starts a fresh one.
+         */
+        @Volatile
+        var nativeStarted = false
     }
+
+    /** This instance is the second one in the process: it only hands over to [RestartActivity] and finishes. */
+    private var restarting = false
 
     private class CreateDoc : ActivityResultContract<Pair<String, String>, Uri?>() {
         override fun createIntent(context: Context, input: Pair<String, String>) =
@@ -227,38 +277,41 @@ class MainActivity : GameActivity() {
     private val createDoc = registerForActivityResult(CreateDoc()) { uri ->
         val ticket = saveTicket
         val src = File(saveSource)
-        try {
-            if (uri == null) {
-                nativeSaveDone(ticket, 0, "", "")
-            } else {
-                val out = contentResolver.openOutputStream(uri, "wt") ?: throw java.io.FileNotFoundException(uri.toString())
-                out.use { src.inputStream().use { input -> input.copyTo(it) } }
-                keepAccess(uri)
-                nativeSaveDone(ticket, 1, uri.toString(), displayName(uri))
+        if (uri == null) {
+            nativeSaveDone(ticket, 0, "", "")
+            src.delete()
+            fileStepDone()
+        } else {
+            io.execute {
+                try {
+                    copyOut(uri, src)
+                    keepAccess(uri)
+                    nativeSaveDone(ticket, 1, uri.toString(), displayName(uri))
+                } catch (e: Exception) {
+                    nativeSaveDone(ticket, -1, e.message ?: e.toString(), "")
+                }
+                src.delete()
+                fileStepDone()
             }
-        } catch (e: Exception) {
-            nativeSaveDone(ticket, -1, e.message ?: e.toString(), "")
         }
-        src.delete()
-        filesBusy = false
-        nextFile()
     }
 
     private val openDoc = registerForActivityResult(OpenDoc()) { uri ->
-        if (uri != null) {
-            try {
+        if (uri == null) {
+            fileStepDone()
+        } else {
+            io.execute {
                 val name = displayName(uri)
-                val dest = File(cacheDir, "open-${System.nanoTime()}.bin")
-                val input = contentResolver.openInputStream(uri) ?: throw java.io.FileNotFoundException(uri.toString())
-                input.use { src -> dest.outputStream().use { src.copyTo(it) } }
-                keepAccess(uri)
-                nativeOpened(name, dest.path, uri.toString())
-            } catch (e: Exception) {
-                nativeNotice(readFailure(displayName(uri), e))
+                try {
+                    val dest = copyIn(uri)
+                    keepAccess(uri)
+                    nativeOpened(name, dest.path, uri.toString())
+                } catch (e: Exception) {
+                    nativeNotice(readFailure(name, e))
+                }
+                fileStepDone()
             }
         }
-        filesBusy = false
-        nextFile()
     }
 
     /** Keep read and write access to a picked document after a restart, if the provider allows it. */
@@ -293,28 +346,35 @@ class MainActivity : GameActivity() {
         val line = files.removeFirstOrNull() ?: return
         val f = line.split('\t')
         if (f[0] == "write") {
-            // Plain Save of a picked workbook: rewrite it without a picker. A failure is reported to Rust,
-            // which shows it on the status line.
+            // Plain Save of a picked workbook: rewrite it without a picker, off the main thread.
             val src = File(f[3])
             val ticket = f[1].toLong()
             val uri = Uri.parse(f[2])
-            try {
-                val out = contentResolver.openOutputStream(uri, "wt") ?: throw java.io.FileNotFoundException(f[2])
-                out.use { o -> src.inputStream().use { it.copyTo(o) } }
-                nativeSaveDone(ticket, 1, f[2], displayName(uri))
-                src.delete()
-            } catch (e: SecurityException) {
-                // The open grant was read-only (a VIEW from another app): ask where to save, as Save As does.
-                saveTicket = ticket
-                saveSource = f[3]
-                filesBusy = true
-                createDoc.launch(Pair(displayName(uri), XLSX_MIME))
-                return
-            } catch (e: Exception) {
-                nativeSaveDone(ticket, -1, e.message ?: e.toString(), "")
-                src.delete()
+            filesBusy = true
+            io.execute {
+                var failure: Exception? = null
+                try {
+                    copyOut(uri, src)
+                    nativeSaveDone(ticket, 1, f[2], displayName(uri))
+                    src.delete()
+                } catch (e: Exception) {
+                    failure = e
+                }
+                val err = failure
+                handler.post {
+                    if (err == null) {
+                        filesBusy = false
+                        nextFile()
+                    } else {
+                        // The document did not take the bytes (a read-only grant from a VIEW, a full disk, a
+                        // provider that went away): keep the cache copy and ask where to save, as Save As does.
+                        nativeNotice("Couldn't save ${displayName(uri)}: ${err.message ?: err}. Choose where to save.")
+                        saveTicket = ticket
+                        saveSource = f[3]
+                        createDoc.launch(Pair(displayName(uri), XLSX_MIME))
+                    }
+                }
             }
-            nextFile()
             return
         }
         filesBusy = true
@@ -349,6 +409,19 @@ class MainActivity : GameActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (nativeStarted) {
+            // Recreated in a process whose UI loop already ran: restart the app, recovering the work (the
+            // old instance flushed it in onDestroy). The helper runs in its own process, so it outlives this one.
+            restarting = true
+            startActivity(Intent(this, RestartActivity::class.java).putExtra("pid", android.os.Process.myPid()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            finish()
+            return
+        }
+        nativeStarted = true
+        savedInstanceState?.let {
+            saveTicket = it.getLong("saveTicket")
+            saveSource = it.getString("saveSource") ?: ""
+        }
         val content = findViewById<View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(content) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
@@ -373,7 +446,9 @@ class MainActivity : GameActivity() {
         reportNight(resources.configuration)
         handler.post(keyboardPoll)
         // A restored instance (process death) must not reopen the document it was launched with.
-        if (savedInstanceState == null) handleIntent(intent)
+        // A launch from Recents hands over the intent that first started the task: that document was opened already.
+        val fromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromHistory) handleIntent(intent)
     }
 
     // singleTask: a document opened from another app while GridCraft runs arrives here.
@@ -407,13 +482,12 @@ class MainActivity : GameActivity() {
             return
         }
         if (uri.scheme == "content") keepAccess(uri)
-        try {
-            val dest = File(cacheDir, "open-${System.nanoTime()}.bin")
-            contentResolver.openInputStream(uri)?.use { input -> dest.outputStream().use { input.copyTo(it) } }
-                ?: throw java.io.FileNotFoundException(uri.toString())
-            nativeOpened(name, dest.path, uri.toString())
-        } catch (e: Exception) {
-            nativeNotice(readFailure(name, e))
+        io.execute {
+            try {
+                nativeOpened(name, copyIn(uri).path, uri.toString())
+            } catch (e: Exception) {
+                nativeNotice(readFailure(name, e))
+            }
         }
     }
 
@@ -472,7 +546,7 @@ class MainActivity : GameActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) return
+        if (restarting || !hasFocus) return
         readClip()
         // Returning from Recents: Android restores the soft keyboard for the focused imeView before the poll runs.
         // Hide it here when the poll would not want it, and drop the focus that restores it.
@@ -485,6 +559,7 @@ class MainActivity : GameActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (restarting) return
         resumeHold = true
     }
 
@@ -498,22 +573,30 @@ class MainActivity : GameActivity() {
     // writes the latest copies on this thread (Rust, recovery), so it does not need the window to draw.
     override fun onPause() {
         super.onPause()
-        nativeFlushRecovery()
+        if (!restarting) nativeFlushRecovery()
     }
 
     override fun onStop() {
         super.onStop()
-        nativeFlushRecovery()
+        if (!restarting) nativeFlushRecovery()
     }
 
     override fun onDestroy() {
-        // The UI loop ends with the activity. Flush first (Rust writes the copies here), then end the process, so
-        // the kill never comes before the copies are written; a new activity in this process is restarted in a
-        // fresh one (onCreate). The kill runs on its own thread: super.onDestroy() can wait on the native loop.
+        if (restarting) {
+            // Nothing was set up in this instance; RestartActivity ends the process.
+            super.onDestroy()
+            return
+        }
+        // The UI loop ends with the activity and cannot start twice in one process. Flush first (Rust writes
+        // the copies here). When the activity is finishing, end the process so the next launch is a cold start.
+        // When the system is only recreating it, keep the process: the new instance's onCreate hands over to
+        // RestartActivity, which restarts the app from a live, visible activity. The kill runs on its own
+        // thread: super.onDestroy() can wait on the native loop.
         nativeFlushRecovery()
-        Thread { android.os.Process.killProcess(android.os.Process.myPid()) }.start()
+        if (isFinishing) Thread { android.os.Process.killProcess(android.os.Process.myPid()) }.start()
         clipboard.removePrimaryClipChangedListener(clipListener)
         handler.removeCallbacks(keyboardPoll)
+        io.shutdown()
         super.onDestroy()
     }
 
